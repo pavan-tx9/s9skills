@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""s9: the gate, ledger and queue under /do and /queue.
+  s9 roles [set k=v ...] | role <name> | home
+  s9 start "<task>" [--spike] [--id q1] | proof "<cmd that fails now>" | flag "<text>"
+  s9 gate | commit ["<msg>"] | park "<why>" | drop | revert <id> ["<why>"]
+  s9 queue add|next|list|mark <id> <status> | digest [n]
+"""
+import fnmatch, hashlib, json, os, re, subprocess, sys, time
+
+S9 = '.s9'
+ROLES = os.path.expanduser(os.environ.get('S9_ROLES', '~/.config/s9skills/roles.json'))
+REQUIRED = ['lead', 'designer', 'designer2', 'attacker', 'checker']
+CHAINABLE = {'attacker', 'checker'}  # review roles may fall back; lead and designers never do
+PROSE = ('.md', '.txt', '.rst')
+COMMENT = re.compile(r'^\s*(//|#|/\*|\*|--|;|$)')
+
+
+def die(msg, code=1):
+    print(msg)
+    sys.exit(code)
+
+
+def run(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True).returncode
+
+
+def git(*args, ok=False):
+    r = subprocess.run(['git', *args], capture_output=True, text=True)
+    if r.returncode and not ok:
+        die(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip() if not ok else (r.returncode, r.stdout.strip())
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump(data, f, indent=1)
+
+
+def adapter():
+    return load('s9.json', {})
+
+
+def state():
+    return load(f'{S9}/state.json', {})
+
+
+def is_test(path, a):
+    return any(fnmatch.fnmatch(path, g) for g in a.get('tests', ['*test*', '*spec*']))
+
+
+def lost(base, path):
+    return [l for l in git('diff', '-U0', base, '--', path).splitlines() if l.startswith('-') and not l.startswith('---')]
+
+
+def ledger(outcome, extra=''):
+    s = state()
+    mins = int((time.time() - s.get('started', time.time())) / 60)
+    flags = ' '.join(s.get('flags', [])) + (' ' + extra if extra else '')
+    row = [time.strftime('%Y-%m-%d %H:%M'), s.get('id', '-'), s.get('task', '-'),
+           f"{s.get('base', '')[:7]}..{git('rev-parse', '--short', 'HEAD')}", f'{mins}m', outcome, flags.strip()]
+    with open(f'{S9}/ledger.tsv', 'a') as f:
+        f.write('\t'.join(row) + '\n')
+    queue_mark(s.get('id'), outcome.split()[0])
+    os.remove(f'{S9}/state.json')
+
+
+def setup_repo():
+    if git('rev-parse', '--is-inside-work-tree', ok=True)[0]:
+        die('s9: not a git repo (git init first)')
+    os.chdir(git('rev-parse', '--show-toplevel'))
+    os.makedirs(S9, exist_ok=True)
+    excl = '.git/info/exclude'
+    if f'{S9}/' not in (open(excl).read() if os.path.exists(excl) else ''):
+        with open(excl, 'a') as f:
+            f.write(f'\n{S9}/\n')
+
+
+# ---- roles ---------------------------------------------------------------
+
+def cmd_roles(args):
+    r = load(ROLES, {})
+    if args and args[0] == 'set':
+        for kv in args[1:]:
+            k, _, v = kv.partition('=')
+            chain = [x.strip() for x in v.split(',') if x.strip()]
+            if k in REQUIRED and len(chain) > 1 and k not in CHAINABLE:
+                die(f'roles: {k} takes one model; only {sorted(CHAINABLE)} fall back')
+            r[k] = chain if k in REQUIRED else v
+        save(ROLES, r)
+    missing = [k for k in REQUIRED if not r.get(k)]
+    for k in REQUIRED + [k for k in r if k not in REQUIRED]:
+        v = r.get(k)
+        print(f"{k}: {' -> '.join(v) if isinstance(v, list) else (v or '(not set)')}")
+    if missing:
+        die(f"roles: missing {' '.join(missing)} (ask the owner, then `s9 roles set ...`)")
+
+
+def cmd_role(args):
+    v = load(ROLES, {}).get(args[0] if args else '')
+    if not v:
+        die(f'role {args[0] if args else "?"}: not set')
+    print('\n'.join(v) if isinstance(v, list) else v)
+
+
+# ---- one task ------------------------------------------------------------
+
+def cmd_start(args):
+    spike, qid, words = False, None, []
+    it = iter(args)
+    for x in it:
+        if x == '--spike':
+            spike = True
+        elif x == '--id':
+            qid = next(it, None)
+        else:
+            words.append(x)
+    task = ' '.join(words)
+    reconcile()
+    s = state()
+    if s.get('id') and s.get('id') != qid:
+        die(f"start: task {s['id']} ({s['task']}) is open: commit, park or `s9 drop` it first")
+    if git('status', '--porcelain') and not s:
+        die('start: the tree has changes no task owns:\n' + git('status', '--short'))
+    tid = qid or hashlib.sha1(f'{task}{time.time()}'.encode()).hexdigest()[:6]
+    if spike:
+        git('switch', '-c', f's9/spike-{tid}')
+    if s.get('id') != tid:
+        save(f'{S9}/state.json', {'id': tid, 'task': task, 'base': git('rev-parse', 'HEAD'),
+                                  'started': time.time(), 'spike': spike, 'flags': []})
+    print(f"start: {tid} on {git('rev-parse', '--short', 'HEAD')}{' (spike: no gate, never merges)' if spike else ''}")
+
+
+def cmd_proof(args):
+    s = need_task()
+    cmd = ' '.join(args)
+    if run(cmd) == 0:
+        die(f'proof: `{cmd}` passes before the change: it proves nothing yet')
+    s['proof'] = cmd
+    save(f'{S9}/state.json', s)
+    print(f'proof: `{cmd}` fails now, as it must')
+
+
+def cmd_flag(args):
+    s = need_task()
+    s.setdefault('flags', []).append(' '.join(args).replace('\t', ' '))
+    save(f'{S9}/state.json', s)
+
+
+def need_task():
+    s = state()
+    if not s.get('id'):
+        die('s9: no open task (`s9 start "<task>"`)')
+    return s
+
+
+def changed(base):
+    git('add', '-A', '-N')
+    return [l.split('\t') for l in git('diff', '--name-status', base).splitlines() if l]
+
+
+def gate_edits(s, a, files):
+    """Adding a check is free; changing or removing one is the owner's."""
+    why = []
+    old = json.loads(git('show', f"{s['base']}:s9.json", ok=True)[1] or '{}')
+    for k in ('build', 'test', 'push'):
+        if k in old and old.get(k) != a.get(k):
+            why.append(f's9.json: {k} changed')
+    for k in ('protect', 'tests'):
+        why += [f's9.json: {k} lost {g}' for g in old.get(k, []) if g not in a.get(k, [])]
+    why += [f's9.json: owners lost {g}' for g in old.get('owners', {}) if g not in a.get('owners', {})]
+    for st, *paths in files:
+        p = paths[-1]
+        if any(fnmatch.fnmatch(p, g) for g in old.get('protect', [])):
+            if st.startswith(('D', 'R')) or lost(s['base'], p):
+                why.append(f'{p}: a protected check changed or lost lines')
+        if st.startswith('D') and is_test(p, old or a):
+            why.append(f'{p}: a test file was deleted')
+    return why
+
+
+def hunks(base, path):
+    diff = git('diff', '-U0', base, '--', path).splitlines()
+    head = diff[:next((i for i, l in enumerate(diff) if l.startswith('@@')), 0)]
+    out, cur = [], None
+    for l in diff:
+        if l.startswith('@@'):
+            cur = [l]
+            out.append(cur)
+        elif cur is not None:
+            cur.append(l)
+    for h in out:
+        added = [l[1:] for l in h[1:] if l.startswith('+')]
+        if added and not all(COMMENT.match(x) for x in added):
+            yield h[0], '\n'.join(head + h) + '\n'
+
+
+def apply(patch, reverse):
+    return subprocess.run(['git', 'apply', '--unidiff-zero'] + (['-R'] if reverse else []),
+                          input=patch, text=True, capture_output=True).returncode
+
+
+def unearned(s, a, files):
+    """Revert each added hunk alone: the proof must fail without it."""
+    bad = []
+    with open(f'{S9}/backup.patch', 'w') as f:
+        f.write(git('diff', '--binary', s['base']) + '\n')
+    for st, *paths in files:
+        p = paths[-1]
+        if st.startswith('D') or is_test(p, a) or p.endswith(PROSE) or p == 's9.json':
+            continue
+        for at, patch in hunks(s['base'], p):
+            if apply(patch, True):
+                bad.append(f'{p} {at}: could not revert alone')
+                continue
+            try:
+                if run(s['proof']) == 0:
+                    bad.append(f'{p} {at}: the proof passes without it')
+            finally:
+                if apply(patch, False):
+                    die(f'gate: could not restore {p}; restore with `git apply {S9}/backup.patch` on the base')
+    return bad
+
+
+def cmd_gate(args):
+    s, a = need_task(), adapter()
+    if s.get('spike'):
+        die('gate: a spike has no gate (`s9 commit` keeps it on its branch)', 0)
+    files = changed(s['base'])
+    refused = gate_edits(s, a, files)
+    for k in ('build', 'test'):
+        if a.get(k) and run(a[k]):
+            refused.append(f'{k} fails: `{a[k]}`')
+    if s.get('proof') and not refused:
+        if run(s['proof']):
+            refused.append(f"proof still fails: `{s['proof']}`")
+        else:
+            refused += unearned(s, a, files)
+    owners = sorted({o for _, *p in files for g, o in a.get('owners', {}).items() if fnmatch.fnmatch(p[-1], g)})
+    shrunk = [p[-1] for st, *p in files if st.startswith('M') and is_test(p[-1], a) and lost(s['base'], p[-1])]
+    flags = [f'owner:{o}' for o in owners] + [f'tests-shrunk:{p}' for p in shrunk] + ([] if s.get('proof') else ['unproven'])
+    if refused:
+        print('gate: refused\n  ' + '\n  '.join(refused))
+        sys.exit(1)
+    git('add', '-A')
+    s['gated'] = git('write-tree')
+    s['flags'] = sorted(set(s.get('flags', []) + flags))
+    save(f'{S9}/state.json', s)
+    print(f"gate: {'unproven' if 'unproven' in flags else 'ok'} {s['gated'][:12]}" + (f"  flags: {' '.join(s['flags'])}" if s['flags'] else ''))
+
+
+def cmd_commit(args):
+    s, a = need_task(), adapter()
+    git('add', '-A')
+    if not s.get('spike') and git('write-tree') != s.get('gated'):
+        die('commit: the tree is not the one the gate passed: gate again')
+    git('commit', '-q', '-m', f"{' '.join(args) or s['task']}\n\ns9: {s['id']}")
+    pushed = ''
+    if not s.get('spike') and a.get('push', True) and git('remote', ok=True)[1]:
+        pushed = ' pushed' if git('push', '-q', 'origin', 'HEAD', ok=True)[0] == 0 else ' push-failed'
+    ledger('spike' if s.get('spike') else 'committed' + pushed)
+    print(f"commit: {git('rev-parse', '--short', 'HEAD')}{pushed}")
+
+
+def cmd_park(args):
+    s = need_task()
+    why = ' '.join(args) or 'no reason given'
+    if git('status', '--porcelain'):
+        git('stash', 'push', '-u', '-q', '-m', f"s9 parked {s['id']}: {why}")
+    ledger('parked', why)
+    print(f"park: {s['id']} ({why}); its changes are in `git stash list`")
+
+
+def cmd_drop(args):
+    if os.path.exists(f'{S9}/state.json'):
+        os.remove(f'{S9}/state.json')
+    print('drop: no open task (the tree is untouched)')
+
+
+def cmd_revert(args):
+    tid, why = args[0], ' '.join(args[1:]) or 'vetoed'
+    sha = git('log', f'--grep=^s9: {tid}$', '--format=%H', '-1')
+    if not sha:
+        die(f'revert: no commit carries s9: {tid}')
+    if git('revert', '--no-edit', sha, ok=True)[0]:
+        git('revert', '--abort', ok=True)
+        queue_add([f'revert {tid} ({why}): resolve its conflicts by hand'], top=True)
+        die(f'revert: {tid} conflicts with later work; queued at the top')
+    if adapter().get('push', True) and git('remote', ok=True)[1]:
+        git('push', '-q', 'origin', 'HEAD', ok=True)
+    print(f'revert: {tid} reverted ({why})')
+
+
+# ---- queue ---------------------------------------------------------------
+
+def queue():
+    return load(f'{S9}/queue.json', [])
+
+
+def queue_add(items, top=False):
+    q = queue()
+    n = max([int(i['id'][1:]) for i in q] + [0])
+    new = [{'id': f'q{n + k + 1}', 'item': it, 'status': 'pending'} for k, it in enumerate(items)]
+    save(f'{S9}/queue.json', new + q if top else q + new)
+    return new
+
+
+def queue_mark(tid, status):
+    q = queue()
+    for i in q:
+        if i['id'] == tid:
+            i['status'] = status
+    save(f'{S9}/queue.json', q)
+
+
+def reconcile():
+    """A crash after a commit: the commit's trailer says the task is done."""
+    s = state()
+    if s.get('id') and git('log', f"{s['base']}..HEAD", f"--grep=^s9: {s['id']}$", '--format=%h', ok=True)[1]:
+        queue_mark(s['id'], 'committed')
+        os.remove(f'{S9}/state.json')
+
+
+def cmd_queue(args):
+    sub = args[0] if args else 'list'
+    if sub == 'add':
+        for i in queue_add(args[1:]):
+            print(f"{i['id']}\t{i['item']}")
+    elif sub == 'next':
+        reconcile()
+        nxt = [i for i in queue() if i['status'] in ('pending', 'running')]
+        if not nxt:
+            die('queue: empty')
+        queue_mark(nxt[0]['id'], 'running')
+        print(f"{nxt[0]['id']}\t{nxt[0]['item']}")
+    elif sub == 'mark':
+        queue_mark(args[1], args[2])
+    else:
+        for i in queue():
+            print(f"{i['id']}\t{i['status']}\t{i['item']}")
+
+
+def cmd_home(args):
+    print(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+
+def cmd_digest(args):
+    rows = open(f'{S9}/ledger.tsv').read().splitlines() if os.path.exists(f'{S9}/ledger.tsv') else []
+    for r in rows[-int(args[0] if args else 10):]:
+        d, tid, task, rng, mins, out, flags = (r.split('\t') + [''] * 7)[:7]
+        print(f'{tid} {out} {mins} {task}' + (f' [{flags}]' if flags else ''))
+
+
+def cmd_help(args):
+    print(__doc__.strip())
+
+
+CMDS = {k[4:]: v for k, v in globals().items() if k.startswith('cmd_')}
+
+if __name__ == '__main__':
+    name = sys.argv[1] if len(sys.argv) > 1 else 'help'
+    if name not in CMDS:
+        die(f's9: unknown command {name} (`s9 help`)')
+    if name not in ('roles', 'role', 'help', 'home'):
+        setup_repo()
+    CMDS[name](sys.argv[2:])

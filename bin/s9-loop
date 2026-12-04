@@ -1,0 +1,14 @@
+#!/bin/bash
+# Runs the queue: the agent does `/do` on each item, one at a time, until the queue is empty.
+# An agent that ends without committing or parking is retried once, then its item parks.
+s9="$(dirname "$(realpath "$0")")/s9"
+agent=$("$s9" role agent) || { echo "s9-loop: set the agent command first: s9 roles set agent='claude -p'"; exit 1; }
+while line=$("$s9" queue next); do
+  id=${line%%$'\t'*} item=${line#*$'\t'}
+  for try in 1 2; do
+    $agent "/do --queue $id $item"
+    "$s9" queue list | grep -q "^$id"$'\t'"running" || continue 2
+  done
+  "$s9" park "the agent ended twice without committing or parking" || "$s9" queue mark "$id" stuck
+done
+"$s9" digest
