@@ -13,10 +13,14 @@ You type two commands:
 ```sh
 git clone https://github.com/pavan-tx9/s9skills ~/Developer/personal/s9skills
 cd ~/Developer/personal/s9skills
-./install.sh ~/.claude/skills    # or whichever Claude skills folder you use
+./install.sh
 ```
 
-This links `/do` and `/queue` into that skills folder, and `s9` and `s9-loop` into
+It finds every Claude account on the machine (`~/.claude`, `~/.claude-*`, `$CLAUDE_CONFIG_DIR`),
+lists them, and asks which to install into; Enter means all. To skip the question, name the
+skills folders yourself: `./install.sh ~/.claude-work/skills`.
+
+It links `/do` and `/queue` into each account's skills folder, and `s9` and `s9-loop` into
 `~/.local/bin`. Nothing is copied, so `git pull` updates everything.
 
 ## First run
